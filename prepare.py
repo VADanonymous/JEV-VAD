@@ -1,26 +1,53 @@
+"""Validate externally prepared training examples and construct stage orders."""
 from common import *
-import math
+from events_evaluate import TrainingAudio
+
+def read_manifest(path):
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    if not rows:
+        raise ValueError('Empty manifest: ' + str(path))
+    ids = [row['id'] for row in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError('Example IDs must be unique: ' + str(path))
+    for row in rows:
+        if row['label'] not in (0, 1):
+            raise ValueError('Labels must be 0 or 1.')
+        if not row.get('source_id') or not row.get('audio_path'):
+            raise ValueError('Examples require source_id and audio_path.')
+    return rows
+
+def stage_order(count, steps):
+    generator = torch.Generator().manual_seed(C['seed'])
+    order = []
+    required = steps * C['batch']
+    while len(order) < required:
+        order.extend(torch.randperm(count, generator=generator).tolist())
+    return order[:required]
 
 def prepare():
-    reference = json.loads(S.OLD_PROTOCOL.read_text())
-    assert C['window_samples'] == 40960
-    assert C['window_samples'] % 10240 == 0
-    assert sha(S.TRAIN / 'manifest.jsonl') == reference['train_manifest']
-    assert sha(S.VAL / 'manifest.jsonl') == reference['val_manifest']
-    ds = S.WindowDataset(S.TRAIN / 'manifest.jsonl', S.TRAIN, S.WindowConfig(256, 32), continue_keep_prob=C['continue_keep_prob'], seed=C['seed'])
-    order = torch.randperm(len(ds), generator=torch.Generator().manual_seed(C['seed'])).tolist()
-    order = order[:len(order) // 4 * 4]
-    assert hashlib.sha256(json.dumps(ds.examples).encode()).hexdigest() == reference['sampling_hash']
-    assert hashlib.sha256(json.dumps(order).encode()).hexdigest() == reference['order_hash']
-    assert ds.label_counts() == reference['label_counts']
-    assert math.ceil(len(order) / C['batch']) == C['sft']['steps']
-    assert not {u.id for u in ds.utts} & {json.loads(s)['id'] for s in (S.VAL / 'manifest.jsonl').open()}
-    second = order[:C['rlcd']['steps'] * C['batch']]
-    assert len(second) == C['rlcd']['steps'] * C['batch']
-    protocol = dict(config=C, layout='qc_audio', order_hash=reference['order_hash'], stage2_order_hash=hashlib.sha256(json.dumps(second).encode()).hexdigest(), train_manifest=reference['train_manifest'], val_manifest=reference['val_manifest'], code_sha256={p.name: sha(p) for p in CODE.glob('*.py')})
+    manifest = (CONFIG_PATH.parent / C['train_manifest']).resolve()
+    val_manifest = (CONFIG_PATH.parent / C['val_manifest']).resolve()
+    rows, val = read_manifest(manifest), read_manifest(val_manifest)
+    if {r['source_id'] for r in rows} & {r['source_id'] for r in val}:
+        raise ValueError('Train/validation source overlap')
+    order = stage_order(len(rows), C['sft']['steps'])
+    second = stage_order(len(rows), C['rlcd']['steps'])
+    digest = lambda x: hashlib.sha256(json.dumps(x).encode()).hexdigest()
+    protocol = dict(config=C, layout='qc_audio', order_hash=digest(order),
+                    stage2_order_hash=digest(second),
+                    train_manifest=sha(manifest), val_manifest=sha(val_manifest),
+                    base_model=BASE_MODEL,
+                    code_sha256={p.name: sha(p) for p in sorted(CODE.glob('*.py'))})
+    H.mkdir(parents=True, exist_ok=True)
     path = H / 'protocol.json'
     if path.exists():
-        assert json.loads(path.read_text()) == protocol, 'Run configuration changed'
+        assert json.loads(path.read_text()) == protocol, 'Run configuration/data/code changed'
     else:
         write(path, protocol)
-    return (ds, order, second, protocol)
+    audio_root = (CONFIG_PATH.parent / C['audio_root']).resolve()
+    return TrainingAudio(rows, audio_root), order, second, protocol
+
+if __name__ == '__main__':
+    ds, order, second, protocol = prepare()
+    print(json.dumps(dict(train_examples=len(ds), sft_updates=C['sft']['steps'],
+                         rlcd_updates=C['rlcd']['steps']), indent=2))

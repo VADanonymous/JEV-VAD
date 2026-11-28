@@ -1,4 +1,4 @@
-"""NOUL specialization of Qwen-Audio-Jev v2 equations 23--32.
+"""Binary endpointing specialization of Qwen-Audio-Jev v2 equations 23--32.
 No clipped PPO/GRPO substitution. Detached importance weights and influence advantage.
 """
 import torch
@@ -6,7 +6,7 @@ from torch.nn import functional as F
 
 def rlcd_loss(logits, labels, *, M=32, epsilon=0.05, generator=None, actions=None, details=False, reduction='mean'):
     assert M >= 3 and 0 <= epsilon < 1
-    z = logits.float()
+    z = logits
     y = labels.to(z.device).long()
     log_policy = torch.stack([F.logsigmoid(-z), F.logsigmoid(z)], dim=-1)
     with torch.no_grad():

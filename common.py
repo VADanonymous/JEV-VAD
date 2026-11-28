@@ -1,16 +1,14 @@
+"""Shared configuration and reproducible checkpoint utilities."""
 from pathlib import Path
-import os, sys, json, time, hashlib, random
+import os, json, time, hashlib, random
 import torch
 import numpy as np
+
 CODE = Path(__file__).resolve().parent
-ROOT = Path(os.environ.get('SEMANTIC_TURN_ROOT', CODE.parent)).resolve()
-H = CODE / 'runs'
-H.mkdir(exist_ok=True)
-C = json.loads((CODE / 'config.json').read_text())
-Q = ROOT / 'qwen3asr-vad/Q13_originalprojector'
-sys.path.insert(0, str(Q))
-sys.path.insert(0, str(ROOT))
-import support as S
+CONFIG_PATH = Path(os.environ.get('JEV_CONFIG', CODE / 'config.json')).resolve()
+C = json.loads(CONFIG_PATH.read_text())
+H = Path(os.environ.get('JEV_RUN_DIR', CODE / 'runs')).resolve()
+BASE_MODEL = os.environ.get('JEV_BASE_MODEL', C['base_model'])
 
 def write(path, value):
     path = Path(path)
@@ -20,25 +18,40 @@ def write(path, value):
     temp.replace(path)
 
 def sha(path):
-    return S.sha(path)
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for block in iter(lambda: f.read(8 * 1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
 
 def save(path, value):
-    S.save(Path(path), value)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix('.tmp')
+    torch.save(value, temp)
+    temp.replace(path)
 
 def status(**values):
     print(json.dumps(values), flush=True)
 
+def seed(value):
+    random.seed(value)
+    np.random.seed(value)
+    torch.manual_seed(value)
+    torch.cuda.manual_seed_all(value)
+
 def setup():
-    assert torch.cuda.is_available()
-    assert not torch.distributed.is_initialized()
+    if not torch.cuda.is_available():
+        raise RuntimeError('CUDA is required; CPU training is not supported.')
+    if torch.distributed.is_initialized():
+        raise RuntimeError('This minimal entry point is single-GPU.')
     torch.cuda.set_device(0)
     torch.set_num_threads(3)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    S.R.seed(C['seed'])
+    seed(C['seed'])
 
 def rng_state():
-    return dict(torch=torch.get_rng_state(), cuda=torch.cuda.get_rng_state(), python=random.getstate(), numpy=np.random.get_state())
+    return dict(torch=torch.get_rng_state(), cuda=torch.cuda.get_rng_state(),
+                python=random.getstate(), numpy=np.random.get_state())
 
 def restore_rng(state):
     torch.set_rng_state(state['torch'])

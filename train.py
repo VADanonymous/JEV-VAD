@@ -1,10 +1,11 @@
 from common import *
-from noul import NoulModel
+from model import JEVVAD
 from prepare import prepare
 from rlcd import rlcd_loss
 from torch.nn import functional as F
 from transformers import get_cosine_schedule_with_warmup
 import fcntl, traceback, gc
+from events_evaluate import collate
 
 def train_stage(stage, m, ds, order, protocol):
     out = H / stage
@@ -24,7 +25,7 @@ def train_stage(stage, m, ds, order, protocol):
     if source:
         expected = json.loads((H / 'sft/complete.json').read_text())['final_trainable_sha256']
         assert init == expected
-    write(out / 'initialization_source.json', dict(source=str(source) if source else 'raw pretrained + fresh LoRA/random NOUL', source_sha256=source_sha, trainable_sha256=init, optimizer='fresh AdamW per stage; only own-stage resume restores optimizer', data_order_sha256=protocol['stage2_order_hash'] if source else protocol['order_hash']))
+    write(out / 'initialization_source.json', dict(source=str(source) if source else 'raw pretrained + fresh LoRA/random scalar head', source_sha256=source_sha, trainable_sha256=init, optimizer='fresh AdamW per stage; only own-stage resume restores optimizer', data_order_sha256=protocol['stage2_order_hash'] if source else protocol['order_hash']))
     params = [p for p in m.parameters() if p.requires_grad]
     cfg = C[stage]
     steps = cfg['steps']
@@ -33,7 +34,7 @@ def train_stage(stage, m, ds, order, protocol):
     action_gen = torch.Generator(device='cuda').manual_seed(C['rlcd']['action_seed'])
     start = 0
     digest = sha(H / 'protocol.json')
-    S.R.seed(C['second_stage_dropout_seed'] if source else C['seed'])
+    seed(C['second_stage_dropout_seed'] if source else C['seed'])
     if (out / 'latest.pt').exists():
         ck = torch.load(out / 'latest.pt', map_location='cpu', weights_only=False)
         assert ck['protocol_sha256'] == digest and ck['stage'] == stage and (ck['source_sha256'] == source_sha)
@@ -57,10 +58,9 @@ def train_stage(stage, m, ds, order, protocol):
         brier = 0.0
         bce = 0.0
         for j in range(0, len(ids), C['micro']):
-            w, l, y = S.collate([ds[i] for i in ids[j:j + C['micro']]])
-            with torch.autocast('cuda', dtype=torch.bfloat16):
-                z = m(w, l)
-            target = y.to(z.device).float()
+            w, l, y = collate([ds[i] for i in ids[j:j + C['micro']]])
+            z = m(w, l)
+            target = y.to(device=z.device, dtype=z.dtype)
             loss = rlcd_loss(z, y, M=cfg['M'], epsilon=cfg['epsilon'], generator=action_gen) if stage == 'rlcd' else F.binary_cross_entropy_with_logits(z, target)
             assert torch.isfinite(loss), (stage, step)
             (loss * (len(y) / len(ids))).backward()
@@ -90,12 +90,13 @@ def train_stage(stage, m, ds, order, protocol):
     status(phase='stage_training_complete', stage=stage, step=steps)
 
 def main():
+    H.mkdir(parents=True, exist_ok=True)
     lock = (H / 'run.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     setup()
     ds, order, second, protocol = prepare()
     for stage in C['stage_order']:
-        m = NoulModel()
+        m = JEVVAD()
         train_stage(stage, m, ds, order if stage == 'sft' else second, protocol)
         del m
         gc.collect()
